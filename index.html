@@ -828,7 +828,7 @@ details summary{cursor:pointer;color:var(--azul);font-weight:700;font-size:14px;
    CONFIGURACIÓN MAESTRA Y CATÁLOGO OFICIAL PDMA
    ============================================================================ */
 const CONFIG = {
-  version: '1.5 · 27-11-2026',
+  version: '1.6 · 02-12-2026',
   modo: 'simulado',
   chunkBytes: 32 * 320 * 1024,             // 10 MiB por bloque (múltiplo de 320 KiB)
   carpetaTecnica: 'PDMA-PRUEBA-FORMULARIO',
@@ -1158,7 +1158,6 @@ function actualizarEstadoSesion(tipo, textoPersonalizado){
     iniciando:   { txt: 'Iniciando sesión…', cls: 'st st-ia' },
     activa:      { txt: 'Sesión activa', cls: 'st st-ok' },
     error:       { txt: 'No se pudo validar la sesión', cls: 'st st-mal' },
-    simulado:    { txt: 'Modo local sin conexión', cls: 'st st-neu' }
   };
   const info = mapa[tipo] || mapa.comprobando;
   const textoFinal = textoPersonalizado || info.txt;
@@ -3694,6 +3693,63 @@ function actualizarBarraGeneral(archivosEnvio){
   }
 }
 
+async function registrarEnCatalogo(reg, okArchs){
+  const candidatos = reg.archivos.filter(x => x.estado === 'SUBIDO' && x.sp_estado !== 'REGISTRADO' && x.sp_estado !== 'YA_EXISTIA');
+  if (!candidatos.length){
+    reg._catalogo_ok = true;
+    reg._catalogo_registrados = reg.archivos.filter(x => x.sp_estado === 'REGISTRADO' || x.sp_estado === 'YA_EXISTIA').length;
+    return;
+  }
+
+  try {
+    const t = await token();
+    const res = await fetch('/api/registrar-catalogo', {
+      method: 'POST',
+      headers: {
+        'X-Graph-Token': t,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        envio: reg.envio,
+        bandeja: reg.bandeja,
+        grupos: reg.grupos,
+        archivos: candidatos
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok){
+      throw new Error(data.error || ('HTTP ' + res.status));
+    }
+
+    const resultados = Array.isArray(data.resultados) ? data.resultados : [];
+    const mapaRes = new Map(resultados.map(r => [r.archivo_id, r]));
+
+    reg.archivos.forEach((x, idx) => {
+      const rItem = mapaRes.get(x.archivo_id);
+      if (rItem){
+        x.sp_estado = rItem.estado;
+        x.sp_item_id = rItem.sp_item_id || null;
+        x.sp_detalle = rItem.detalle || null;
+        if (okArchs[idx] && okArchs[idx].resultado){
+          okArchs[idx].resultado.sp_estado = rItem.estado;
+          okArchs[idx].resultado.sp_item_id = rItem.sp_item_id || null;
+          okArchs[idx].resultado.sp_detalle = rItem.detalle || null;
+        }
+      }
+    });
+
+    const totalSubidos = reg.archivos.filter(x => x.estado === 'SUBIDO').length;
+    const totalRegistrados = reg.archivos.filter(x => x.sp_estado === 'REGISTRADO' || x.sp_estado === 'YA_EXISTIA').length;
+    reg._catalogo_registrados = totalRegistrados;
+    reg._catalogo_ok = totalRegistrados === totalSubidos;
+    reg._catalogo_error = reg._catalogo_ok ? null : 'Algunos elementos no pudieron registrarse en SharePoint.';
+  } catch(e){
+    reg._catalogo_ok = false;
+    reg._catalogo_registrados = reg.archivos.filter(x => x.sp_estado === 'REGISTRADO' || x.sp_estado === 'YA_EXISTIA').length;
+    reg._catalogo_error = String(e.message || e).slice(0, 300);
+  }
+}
+
 async function ejecutarEnvio(esReintento){
   if (!esReintento && !pasoValido(2)) return;
   E.enviando = true;
@@ -3738,103 +3794,95 @@ async function ejecutarEnvio(esReintento){
 
   let reg;
 
-  if (CONFIG.modo === 'graph'){
-    // Paso A: Creación idempotente de carpetas en BANDEJA/{codigo}
-    try {
-      if (!ses.carpetaEnvio){
-        const bandeja = await carpetaHija(DESTINO.driveId, DESTINO.id, 'BANDEJA');
-        ses.carpetaEnvio = await carpetaHija(DESTINO.driveId, bandeja.id, ses.codigo);
-      }
-      if (multi){
-        for (let i = 0; i < E.grupos.length; i++){
-          const g = E.grupos[i];
-          if (!ses.subcarpetasMap[g.id]){
-            ses.subcarpetasMap[g.id] = await carpetaHija(DESTINO.driveId, ses.carpetaEnvio.id, `G${i + 1}`);
-          }
+  // Paso A: Creación idempotente de carpetas en BANDEJA/{codigo}
+  try {
+    if (!ses.carpetaEnvio){
+      const bandeja = await carpetaHija(DESTINO.driveId, DESTINO.id, 'BANDEJA');
+      ses.carpetaEnvio = await carpetaHija(DESTINO.driveId, bandeja.id, ses.codigo);
+    }
+    if (multi){
+      for (let i = 0; i < E.grupos.length; i++){
+        const g = E.grupos[i];
+        if (!ses.subcarpetasMap[g.id]){
+          ses.subcarpetasMap[g.id] = await carpetaHija(DESTINO.driveId, ses.carpetaEnvio.id, `G${i + 1}`);
         }
       }
-      ses.errorCarpeta = null;
-    } catch(e){
-      E.enviando = false;
-      ses.errorCarpeta = String(e.message || e).slice(0, 300);
-      $('#progContenedor').innerHTML += `
-        <div class="msg err">
-          <b>No se pudo crear la carpeta de recepción en OneDrive</b>
-          ${esc(ses.errorCarpeta)}
-          <div class="acc">
-            <button type="button" class="btn-xs prim" id="bRetryCarpeta">↻ Reintentar creación de carpeta</button>
-            <button type="button" class="btn-xs" id="bVolverRevCarpeta">← Volver a revisión</button>
-          </div>
-        </div>`;
-      $('#bRetryCarpeta').onclick = () => ejecutarEnvio(true);
-      $('#bVolverRevCarpeta').onclick = () => irA(2);
-      return;
     }
+    ses.errorCarpeta = null;
+  } catch(e){
+    E.enviando = false;
+    ses.errorCarpeta = String(e.message || e).slice(0, 300);
+    $('#progContenedor').innerHTML += `
+      <div class="msg err">
+        <b>No se pudo crear la carpeta de recepción en OneDrive</b>
+        ${esc(ses.errorCarpeta)}
+        <div class="acc">
+          <button type="button" class="btn-xs prim" id="bRetryCarpeta">↻ Reintentar creación de carpeta</button>
+          <button type="button" class="btn-xs" id="bVolverRevCarpeta">← Volver a revisión</button>
+        </div>
+      </div>`;
+    $('#bRetryCarpeta').onclick = () => ejecutarEnvio(true);
+    $('#bVolverRevCarpeta').onclick = () => irA(2);
+    return;
+  }
 
-    // Paso B: Subir únicamente archivos que aún no estén en estado 'SUBIDO'
-    for (const a of okArchs){
-      if (a.resultado && a.resultado.estado === 'SUBIDO'){
-        a.progreso = 100;
-        continue;
-      }
-      const stEl = $(`#subSt_${a.id}`);
-      const barEl = $(`#subBar_${a.id}`);
-      stEl.className = 'st st-av'; stEl.textContent = 'Subiendo…';
-      barEl.classList.remove('err');
-      const targetFolderId = multi ? ses.subcarpetasMap[a.grupoId].id : ses.carpetaEnvio.id;
-      try {
-        const it = await subirArchivo(a, DESTINO.driveId, targetFolderId, f => {
-          a.progreso = f * 100;
-          barEl.style.width = a.progreso + '%';
-          actualizarBarraGeneral(okArchs);
-        });
-        a.resultado = {
-          estado: it.size === a.bytes ? 'SUBIDO' : 'TAMAÑO_DISTINTO',
-          id_onedrive: it.id,
-          bytes_onedrive: it.size,
-          nombre_onedrive: it.name,
-          quickxorhash: it.file && it.file.hashes && it.file.hashes.quickXorHash || null
-        };
-        barEl.classList.add('fin');
-        stEl.className = a.resultado.estado === 'SUBIDO' ? 'st st-ok' : 'st st-mal';
-        stEl.textContent = a.resultado.estado === 'SUBIDO' ? 'Recibido' : 'Tamaño distinto';
-      } catch(e){
-        a.progreso = 0;
-        a.resultado = { estado: 'ERROR', detalle: String(e.message || e).slice(0, 300) };
-        barEl.classList.add('err');
-        stEl.className = 'st st-mal'; stEl.textContent = 'Error';
-      }
-    }
-
-    // Paso C: Generar y guardar manifiesto JSON (sobrescribe limpiamente sin duplicar)
-    reg = construirManifiesto(ses.codigo);
-    reg.bandeja = DESTINO.nombre + '/BANDEJA/' + ses.codigo + '/';
-    reg.archivos.forEach((x, idx) => Object.assign(x, okArchs[idx].resultado));
-    reg.subidos = reg.archivos.filter(x => x.estado === 'SUBIDO').length;
-    try {
-      await subirJson(DESTINO.driveId, ses.carpetaEnvio.id, ses.codigo + '.json', reg);
-      reg._json_guardado = true;
-    } catch(e){
-      reg._json_guardado = false;
-      reg._json_error = String(e.message || e).slice(0, 300);
-    }
-    reg._carpeta_web = ses.carpetaEnvio.webUrl;
-  } else {
-    // Modo local sin conexión
-    for (const a of okArchs){
-      const stEl = $(`#subSt_${a.id}`);
-      const barEl = $(`#subBar_${a.id}`);
-      stEl.className = 'st st-av'; stEl.textContent = 'Simulando…';
-      await new Promise(r => setTimeout(r, 200));
+  // Paso B: Subir únicamente archivos que aún no estén en estado 'SUBIDO'
+  for (const a of okArchs){
+    if (a.resultado && a.resultado.estado === 'SUBIDO'){
       a.progreso = 100;
-      a.resultado = { estado: 'SUBIDO' };
-      barEl.style.width = '100%'; barEl.classList.add('fin');
-      actualizarBarraGeneral(okArchs);
-      stEl.className = 'st st-ok'; stEl.textContent = 'Simulado';
+      continue;
     }
-    reg = construirManifiesto(ses.codigo);
-    reg.subidos = okArchs.length;
+    const stEl = $(`#subSt_${a.id}`);
+    const barEl = $(`#subBar_${a.id}`);
+    stEl.className = 'st st-av'; stEl.textContent = 'Subiendo…';
+    barEl.classList.remove('err');
+    const targetFolderId = multi ? ses.subcarpetasMap[a.grupoId].id : ses.carpetaEnvio.id;
+    try {
+      const it = await subirArchivo(a, DESTINO.driveId, targetFolderId, f => {
+        a.progreso = f * 100;
+        barEl.style.width = a.progreso + '%';
+        actualizarBarraGeneral(okArchs);
+      });
+      a.resultado = {
+        estado: it.size === a.bytes ? 'SUBIDO' : 'TAMAÑO_DISTINTO',
+        id_onedrive: it.id,
+        bytes_onedrive: it.size,
+        nombre_onedrive: it.name,
+        quickxorhash: it.file && it.file.hashes && it.file.hashes.quickXorHash || null
+      };
+      barEl.classList.add('fin');
+      stEl.className = a.resultado.estado === 'SUBIDO' ? 'st st-ok' : 'st st-mal';
+      stEl.textContent = a.resultado.estado === 'SUBIDO' ? 'Recibido' : 'Tamaño distinto';
+    } catch(e){
+      a.progreso = 0;
+      a.resultado = { estado: 'ERROR', detalle: String(e.message || e).slice(0, 300) };
+      barEl.classList.add('err');
+      stEl.className = 'st st-mal'; stEl.textContent = 'Error';
+    }
+  }
+
+  // Paso C: Generar y guardar manifiesto JSON (sobrescribe limpiamente sin duplicar)
+  reg = construirManifiesto(ses.codigo);
+  reg.bandeja = DESTINO.nombre + '/BANDEJA/' + ses.codigo + '/';
+  reg.archivos.forEach((x, idx) => Object.assign(x, okArchs[idx].resultado));
+  reg.subidos = reg.archivos.filter(x => x.estado === 'SUBIDO').length;
+  reg._carpeta_web = ses.carpetaEnvio.webUrl;
+
+  // Paso D: Registrar elementos subidos en SharePoint (CatalogoPDMA)
+  if (reg.subidos > 0){
+    $('#pgVel').textContent = 'Registrando elementos en SharePoint (CatalogoPDMA)…';
+    await registrarEnCatalogo(reg, okArchs);
+  } else {
+    reg._catalogo_ok = false;
+    reg._catalogo_registrados = 0;
+  }
+
+  try {
+    await subirJson(DESTINO.driveId, ses.carpetaEnvio.id, ses.codigo + '.json', reg);
     reg._json_guardado = true;
+  } catch(e){
+    reg._json_guardado = false;
+    reg._json_error = String(e.message || e).slice(0, 300);
   }
 
   E.ultimo = reg;
@@ -3851,6 +3899,9 @@ async function reintentarSoloManifiesto(){
   reg.archivos.forEach((x, idx) => Object.assign(x, okArchs[idx].resultado));
   reg.subidos = reg.archivos.filter(x => x.estado === 'SUBIDO').length;
   reg._carpeta_web = ses.carpetaEnvio.webUrl;
+  if (reg.subidos > 0){
+    await registrarEnCatalogo(reg, okArchs);
+  }
   try {
     await subirJson(DESTINO.driveId, ses.carpetaEnvio.id, ses.codigo + '.json', reg);
     reg._json_guardado = true;
@@ -3862,6 +3913,19 @@ async function reintentarSoloManifiesto(){
   mostrarRecibo(reg);
 }
 
+async function reintentarSoloCatalogo(){
+  if (!E.ultimo || !E.sesionSubida || !E.sesionSubida.carpetaEnvio) return;
+  const btn = $('#bRetryCatalogo');
+  if (btn){ btn.disabled = true; btn.textContent = 'Registrando en SharePoint…'; }
+  const okArchs = E.archivos.filter(a => !a.bloqueo);
+  await registrarEnCatalogo(E.ultimo, okArchs);
+  try {
+    await subirJson(DESTINO.driveId, E.sesionSubida.carpetaEnvio.id, E.sesionSubida.codigo + '.json', E.ultimo);
+    E.ultimo._json_guardado = true;
+  } catch(_){}
+  mostrarRecibo(E.ultimo);
+}
+
 function mostrarRecibo(reg){
   $('#zonaSubidaActiva').classList.add('oculto');
   $('#zonaReciboFinal').classList.remove('oculto');
@@ -3870,15 +3934,17 @@ function mostrarRecibo(reg){
   const tot = reg.archivos.length;
   const ok = reg.subidos;
   const fallidos = reg.archivos.filter(x => x.estado !== 'SUBIDO');
-  const jsonOk = CONFIG.modo === 'graph' ? !!reg._json_guardado : true;
-  const completo = ok === tot && jsonOk;
+  const jsonOk = !!reg._json_guardado;
+  const catOk = !!reg._catalogo_ok;
+  const catReg = reg._catalogo_registrados || 0;
+  const completo = ok === tot && jsonOk && catOk;
   const fallidoTotal = ok === 0;
 
   if (completo){
     $('#rSello').textContent = '✓';
     $('#rSello').style.background = 'var(--ok)';
-    $('#rTitulo').textContent = 'Material recibido en bandeja';
-    $('#rTexto').innerHTML = `Se recibieron correctamente <b>${ok} de ${tot} archivo(s)</b> en <b>${reg.grupos.length} grupo(s)</b> y se guardó el manifiesto JSON. Quedan resguardados en bandeja para su catalogación en SharePoint.`;
+    $('#rTitulo').textContent = 'Material recibido y registrado en el catálogo';
+    $('#rTexto').innerHTML = `Se recibieron correctamente <b>${ok} de ${tot} archivo(s)</b> en <b>${reg.grupos.length} grupo(s)</b>, se guardó el manifiesto JSON y quedaron registrados <b>${catReg} ítem(s)</b> en <b>CatalogoPDMA</b>.`;
   } else if (fallidoTotal){
     $('#rSello').textContent = '✕';
     $('#rSello').style.background = 'var(--red)';
@@ -3888,7 +3954,7 @@ function mostrarRecibo(reg){
     $('#rSello').textContent = '!';
     $('#rSello').style.background = 'var(--amber)';
     $('#rTitulo').textContent = 'Envío recibido parcialmente';
-    $('#rTexto').innerHTML = `Se recibieron <b>${ok} de ${tot} archivo(s)</b>, pero <b>${fallidos.length} archivo(s)</b>${!jsonOk ? ' y el manifiesto JSON' : ''} requieren atención.`;
+    $('#rTexto').innerHTML = `Se recibieron <b>${ok} de ${tot} archivo(s)</b> en OneDrive y <b>${catReg}</b> en SharePoint, pero hay pasos pendientes que requieren atención.`;
   }
 
   // Botones de recuperación idempotente
@@ -3905,6 +3971,19 @@ function mostrarRecibo(reg){
         </div>
       </div>`;
     recBox.querySelector('#bRetryFallidos').onclick = () => ejecutarEnvio(true);
+  } else if (!catOk && ok > 0){
+    const fallidosSp = reg.archivos.filter(x => x.estado === 'SUBIDO' && x.sp_estado !== 'REGISTRADO' && x.sp_estado !== 'YA_EXISTIA');
+    const listaSpErr = fallidosSp.map(f => `<li><b>${esc(f.nombre)}</b>: ${esc(f.sp_detalle || 'Error de registro')}</li>`).join('');
+    recBox.innerHTML += `
+      <div class="msg warn" style="margin-bottom:10px">
+        <b>Los archivos se subieron a OneDrive, pero falta registrar ${fallidosSp.length} ítem(s) en CatalogoPDMA</b>
+        ${esc(reg._catalogo_error || '')}
+        ${listaSpErr ? `<ul style="margin:4px 0 6px 18px;padding:0">${listaSpErr}</ul>` : ''}
+        <div class="acc">
+          <button type="button" class="btn-xs prim" id="bRetryCatalogo">↻ Reintentar registro en SharePoint</button>
+        </div>
+      </div>`;
+    recBox.querySelector('#bRetryCatalogo').onclick = () => reintentarSoloCatalogo();
   } else if (!jsonOk){
     recBox.innerHTML += `
       <div class="msg warn" style="margin-bottom:10px">
@@ -3919,7 +3998,7 @@ function mostrarRecibo(reg){
 
   const bandeja = `<span class="ruta">OneDrive · ${esc(reg.bandeja.replace(/\/$/,'').replace(/\//g,' › '))}</span>`;
   $('#rDonde').className = 'msg ' + (completo ? 'ok' : (fallidoTotal ? 'err' : 'warn'));
-  $('#rDonde').innerHTML = (completo ? '<b>Recepción confirmada</b>' : '<b>Detalle de ubicación en bandeja</b>') +
+  $('#rDonde').innerHTML = (completo ? '<b>Recepción y catalogación confirmadas</b>' : '<b>Detalle de ubicación en bandeja</b>') +
     `Carpeta de recepción (${esc(CONFIG.entorno.nombreVisible)}): ${bandeja}` +
     (reg._carpeta_web ? ` · <a href="${esc(reg._carpeta_web)}" target="_blank" rel="noopener">Abrir carpeta en OneDrive</a>` : '');
 
@@ -4288,17 +4367,11 @@ async function iniciar(){
   mostrarSoloPantalla('carga');
 
   const C = window.PDMA_CONFIG;
-  if (!(C && C.clientId && window.msal && location.protocol.startsWith('http'))){
-    CONFIG.modo = 'simulado';
-    CONFIG.usuario = { nombre: 'Usuario local (sin M365)', correo: 'modo.local@armonia-bo.org', upn: '' };
-    $('#uNombre').textContent = CONFIG.usuario.nombre;
-    $('#uCorreo').textContent = CONFIG.usuario.correo;
-    $('#cardUNombre').textContent = CONFIG.usuario.nombre;
-    $('#cardUCorreo').textContent = CONFIG.usuario.correo;
-    actualizarEstadoSesion('simulado');
-    await cargarDirectorioInternosCompleto();
-    irA(0);
-    mostrarSoloPantalla('app');
+  if (!(C && C.clientId && C.tenantId && window.msal && location.protocol.startsWith('http'))){
+    actualizarEstadoSesion('error');
+    $('#loginTitulo').textContent = 'Acceso restringido · Autenticación requerida';
+    $('#loginErr').innerHTML = `<div class="msg err" style="text-align:left"><b>No se pudo inicializar el módulo de seguridad de Microsoft 365</b>Verifica tu conexión a internet y que la aplicación se ejecute desde un servidor web autorizado.</div>`;
+    mostrarSoloPantalla('login');
     return;
   }
 
