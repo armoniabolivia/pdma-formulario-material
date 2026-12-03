@@ -1,5 +1,6 @@
 const TENANT_ID = 'a81c5bcd-4124-475d-a58d-0ac4b49bb1bf';
 const CLIENT_ID = '8fb2c082-71df-493b-83b6-7bb293f287cc';
+const SITE_URL = 'https://armoniabolivia.sharepoint.com/sites/BibliotecaAudiovisualArmonia';
 const SITE_ID = 'armoniabolivia.sharepoint.com,43966133-0473-4585-9ae5-92535cc35529,0f6c4c16-f87c-4c5a-855e-1008fabb5c6c';
 const LIST_ID = '010ed055-74bb-4337-8874-07323bc06b16';
 const DRIVE_ID = 'b!gmRU6h1eHEC6gNvlnvuutmdMnJmQjpxKnPRenqbT-f7Jt9YhBgAUTaZIYdbyDohM';
@@ -7,11 +8,10 @@ const DOMINIO_PERMITIDO = '@armonia-bo.org';
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
 
 // Control de fase de ingesta:
-// 'bandeja'    -> Fase 1 (prueba): valida que el archivo exista dentro de BANDEJA/{codigo}
+// 'bandeja'    -> Fase 1 (prueba): valida que el archivo exista dentro de BANDEJA/{codigo}/Paisaje/Programa/Gestion/Actividad...
 // 'produccion' -> Fase 2: valida ubicación definitiva en OneDrive
 const FASE_INGESTA = (process.env.PDMA_FASE_INGESTA || 'bandeja').toLowerCase().trim();
 
-// Listas blancas estrictas de taxonomía SharePoint
 const PAISAJES_PERMITIDOS = new Set([
   'I PASTIZALES DEL BENI',
   'II YUNGAS',
@@ -35,7 +35,6 @@ const FORMATOS_MAP = {
   audio: 'Audio'
 };
 
-// Control de tasa en memoria por instancia (30 lotes cada 10 minutos por usuario)
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_MAX_REQ = 30;
 const rateStore = new Map();
@@ -78,10 +77,17 @@ function truncar(valor, maxLen = 255) {
   return s.length > maxLen ? s.slice(0, maxLen) : s;
 }
 
+function limpiarEspacios(s) {
+  return String(s ?? '').trim().replace(/\s+/g, ' ');
+}
+
+function normTxt(s) {
+  return limpiarEspacios(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
 function normalizarFechaSharePoint(fechaStr) {
   if (!fechaStr) return null;
   const s = String(fechaStr).trim();
-  // Acepta 'YYYY-MM-DD HH:MM:SS' o ISO
   const m = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2}:\d{2}))?/);
   if (!m) return null;
   const hora = m[2] || '00:00:00';
@@ -116,6 +122,42 @@ async function obtenerTokenApp(clientSecret) {
   }
   const data = await res.json();
   return data.access_token;
+}
+
+async function asegurarFotografosExternosEnChoice(appToken, nombresExternos) {
+  const candidatos = [...new Set((nombresExternos || []).map(limpiarEspacios).filter(Boolean))];
+  if (!candidatos.length) return;
+  try {
+    const colsRes = await fetch(`${GRAPH_BASE}/sites/${SITE_ID}/lists/${LIST_ID}/columns`, {
+      headers: { Authorization: 'Bearer ' + appToken }
+    });
+    if (!colsRes.ok) return;
+    const colsData = await colsRes.json();
+    const colExt = (colsData.value || []).find(c => c.name === 'FotografoExterno');
+    if (!colExt || !colExt.choice || !Array.isArray(colExt.choice.choices)) return;
+
+    const actuales = colExt.choice.choices.map(limpiarEspacios).filter(Boolean);
+    const setNorm = new Set(actuales.map(normTxt));
+    const faltantes = candidatos.filter(n => !setNorm.has(normTxt(n)));
+    if (!faltantes.length) return;
+
+    const actualizados = [...actuales, ...faltantes].sort((a, b) => a.localeCompare(b, 'es'));
+    await fetch(`${GRAPH_BASE}/sites/${SITE_ID}/lists/${LIST_ID}/columns/${colExt.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: 'Bearer ' + appToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        choice: {
+          allowTextEntry: true,
+          choices: actualizados
+        }
+      })
+    });
+  } catch (_) {
+    // Si la actualización del Choice falla, no bloquea el registro de los ítems
+  }
 }
 
 async function existeEnCatalogo(appToken, oneDriveId) {
@@ -196,8 +238,12 @@ module.exports = async function (context, req) {
       }
     }
 
-    // 5. Obtener token de aplicación (solo permisos backend; nunca se expone al navegador)
+    // 5. Obtener token de aplicación (backend) y sincronizar nuevos FotografoExterno en el Choice de SharePoint
     const appToken = await obtenerTokenApp(clientSecret);
+    const externosLote = archivos
+      .filter(a => a && a.fotografo && a.fotografo.tipo === 'externo' && a.fotografo.nombre)
+      .map(a => a.fotografo.nombre);
+    await asegurarFotografosExternosEnChoice(appToken, externosLote);
 
     const resultados = [];
     const bandejaBase = String(bandeja || '').replace(/^\/+/, '');
@@ -238,10 +284,11 @@ module.exports = async function (context, req) {
           continue;
         }
 
-        // 6. Verificación física en OneDrive antes de escribir en SharePoint
-        const odRes = await fetch(`${GRAPH_BASE}/drives/${DRIVE_ID}/items/${encodeURIComponent(oneDriveId)}?$select=id,name,size,file,parentReference`, {
-          headers: { Authorization: 'Bearer ' + appToken }
-        });
+        // 6. Verificación física en OneDrive y lectura silenciosa de metadatos técnicos (photo, image, video)
+        const odRes = await fetch(
+          `${GRAPH_BASE}/drives/${DRIVE_ID}/items/${encodeURIComponent(oneDriveId)}?$select=id,name,size,file,image,video,photo,parentReference`,
+          { headers: { Authorization: 'Bearer ' + appToken } }
+        );
         if (!odRes.ok) {
           resultados.push({ archivo_id: archId, estado: 'ERROR', detalle: `Archivo no verificado en OneDrive (HTTP ${odRes.status}).` });
           continue;
@@ -269,11 +316,12 @@ module.exports = async function (context, req) {
           continue;
         }
 
-        // 8. Construcción segura de campos para CatalogoPDMA
+        // 8. Construcción completa de columnas para CatalogoPDMA
         const subcarpeta = String(arch.subcarpeta_bandeja || '').replace(/^\/+/, '');
         const nombreFinal = odItem.name || arch.nombre_onedrive || arch.nombre;
         const enlaceVisor = truncar(`${bandejaBase}${subcarpeta}${nombreFinal}`, 255);
-        const miniaturaUrl = `${GRAPH_BASE}/drives/${DRIVE_ID}/items/${oneDriveId}/thumbnails/0/large/content`;
+        // URL v2.0 nativa de SharePoint compatible con PnP Modern Search
+        const miniaturaUrl = `${SITE_URL}/_api/v2.0/drives/${DRIVE_ID}/items/${oneDriveId}/thumbnails/0/large/content`;
 
         const fields = {
           Title: truncar(nombreFinal, 255),
@@ -300,6 +348,24 @@ module.exports = async function (context, req) {
           fields.FechaCaptura = fechaIso;
         }
 
+        // Metadatos técnicos silenciosos extraídos por OneDrive Graph (sin guardar Latitud/Longitud)
+        const ancho = (odItem.image && odItem.image.width) || (odItem.video && odItem.video.width) || null;
+        const alto = (odItem.image && odItem.image.height) || (odItem.video && odItem.video.height) || null;
+        if (typeof ancho === 'number' && ancho > 0) fields.Ancho = ancho;
+        if (typeof alto === 'number' && alto > 0) fields.Alto = alto;
+        if (typeof ancho === 'number' && ancho > 0 && typeof alto === 'number' && alto > 0) {
+          fields.Resolucion = `${ancho}x${alto}`;
+        }
+        if (odItem.video && typeof odItem.video.duration === 'number' && odItem.video.duration > 0) {
+          fields.Duracion = Math.round(odItem.video.duration);
+        }
+        if (odItem.photo && odItem.photo.cameraMake) {
+          fields.MarcaCamara = truncar(odItem.photo.cameraMake, 255);
+        }
+        if (odItem.photo && odItem.photo.cameraModel) {
+          fields.ModeloCamara = truncar(odItem.photo.cameraModel, 255);
+        }
+
         // Autoría exclusiva (FotografoInterno vs FotografoExterno)
         if (arch.fotografo && arch.fotografo.tipo === 'interno') {
           const spUserId = Number(arch.fotografo.id_sharepoint);
@@ -310,13 +376,16 @@ module.exports = async function (context, req) {
           fields.FotografoExterno = truncar(arch.fotografo.nombre, 255);
         }
 
-        // Detalles descriptivos: Lugar, Especie (trilingüe), Descripción y Etiquetas IA
+        // Detalles descriptivos: Lugar, Especie (trilingüe), EspecieID, Descripción y Etiquetas IA
         const det = arch.detalles || {};
         if (det.lugar && String(det.lugar).trim()) {
           fields.Lugar = truncar(det.lugar, 255);
         }
         if (det.especie && det.especie.nombres_busqueda) {
           fields.Especie = truncar(det.especie.nombres_busqueda, 255);
+        }
+        if (det.especie && det.especie.id) {
+          fields.EspecieID = truncar(det.especie.id, 255);
         }
 
         const iaObj = arch.ia || {};

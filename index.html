@@ -828,7 +828,7 @@ details summary{cursor:pointer;color:var(--azul);font-weight:700;font-size:14px;
    CONFIGURACIÓN MAESTRA Y CATÁLOGO OFICIAL PDMA
    ============================================================================ */
 const CONFIG = {
-  version: '1.6 · 02-12-2026',
+  version: '1.7 · 02-12-2026',
   modo: 'simulado',
   chunkBytes: 32 * 320 * 1024,             // 10 MiB por bloque (múltiplo de 320 KiB)
   carpetaTecnica: 'PDMA-PRUEBA-FORMULARIO',
@@ -3611,7 +3611,8 @@ function construirManifiesto(codigo){
     },
     bandeja: CONFIG.carpetaTecnica + '/BANDEJA/' + codigo + '/',
     grupos: E.grupos.map((g, idx) => {
-      const subcarpeta = multi ? `G${idx + 1}/` : '';
+      const segs = rutaGrupo(g);
+      const subcarpeta = segs.join('/') + '/';
       return {
         grupo_id: g.id,
         indice: idx + 1,
@@ -3624,13 +3625,13 @@ function construirManifiesto(codigo){
           subactividad: g.subactividad || '',
           linea_estrategica: g.lineaEstrategica || '',
           por_definir: g.actividad === CONFIG.porDefinir,
-          ruta: rutaGrupo(g).join('\\')
+          ruta: segs.join('\\')
         }
       };
     }),
     archivos: okArchs.map(a => {
-      const gIdx = E.grupos.findIndex(g => g.id === a.grupoId);
-      const subcarpeta = multi ? `G${gIdx + 1}/` : '';
+      const gObj = E.grupos.find(g => g.id === a.grupoId) || E.grupos[0];
+      const subcarpeta = rutaGrupo(gObj).join('/') + '/';
       return {
         archivo_id: a.id,
         grupo_id: a.grupoId,
@@ -3794,18 +3795,20 @@ async function ejecutarEnvio(esReintento){
 
   let reg;
 
-  // Paso A: Creación idempotente de carpetas en BANDEJA/{codigo}
+  // Paso A: Creación idempotente de carpetas en BANDEJA/{codigo}/Paisaje/Programa/Gestion/Actividad[/Subactividad]
   try {
     if (!ses.carpetaEnvio){
       const bandeja = await carpetaHija(DESTINO.driveId, DESTINO.id, 'BANDEJA');
       ses.carpetaEnvio = await carpetaHija(DESTINO.driveId, bandeja.id, ses.codigo);
     }
-    if (multi){
-      for (let i = 0; i < E.grupos.length; i++){
-        const g = E.grupos[i];
-        if (!ses.subcarpetasMap[g.id]){
-          ses.subcarpetasMap[g.id] = await carpetaHija(DESTINO.driveId, ses.carpetaEnvio.id, `G${i + 1}`);
+    for (let i = 0; i < E.grupos.length; i++){
+      const g = E.grupos[i];
+      if (!ses.subcarpetasMap[g.id]){
+        let actual = ses.carpetaEnvio;
+        for (const seg of rutaGrupo(g)){
+          actual = await carpetaHija(DESTINO.driveId, actual.id, seg);
         }
+        ses.subcarpetasMap[g.id] = actual;
       }
     }
     ses.errorCarpeta = null;
@@ -3814,7 +3817,7 @@ async function ejecutarEnvio(esReintento){
     ses.errorCarpeta = String(e.message || e).slice(0, 300);
     $('#progContenedor').innerHTML += `
       <div class="msg err">
-        <b>No se pudo crear la carpeta de recepción en OneDrive</b>
+        <b>No se pudo crear la estructura de carpetas en OneDrive</b>
         ${esc(ses.errorCarpeta)}
         <div class="acc">
           <button type="button" class="btn-xs prim" id="bRetryCarpeta">↻ Reintentar creación de carpeta</button>
@@ -3836,7 +3839,7 @@ async function ejecutarEnvio(esReintento){
     const barEl = $(`#subBar_${a.id}`);
     stEl.className = 'st st-av'; stEl.textContent = 'Subiendo…';
     barEl.classList.remove('err');
-    const targetFolderId = multi ? ses.subcarpetasMap[a.grupoId].id : ses.carpetaEnvio.id;
+    const targetFolderId = ses.subcarpetasMap[a.grupoId].id;
     try {
       const it = await subirArchivo(a, DESTINO.driveId, targetFolderId, f => {
         a.progreso = f * 100;
